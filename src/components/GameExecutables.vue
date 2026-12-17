@@ -4,7 +4,9 @@ import type { Game, GameExecutable } from '@/types/types';
 import { computed, inject, ref, watch } from 'vue';
 import { useGlobalState } from '@/composables/state';
 import {
+    executablePathsEqual,
     getExecutableLaunchPayload,
+    getProcessCandidateExecutables,
     getSourceExecutables,
     type SourcedExecutable,
     splitExecutableName,
@@ -31,24 +33,49 @@ watch(() => props.game?.uid ?? props.game?.id, () => {
 
 const source1Executables = computed(() => getSourceExecutables(props.game, 1));
 const source2Executables = computed(() => getSourceExecutables(props.game, 2));
-const currentExecutables = computed<SourcedExecutable[]>(() => {
+const baseExecutables = computed<SourcedExecutable[]>(() => {
     if (selectedSource.value === '1') return source1Executables.value;
     if (selectedSource.value === '2') return source2Executables.value;
     return source1Executables.value.length ? source1Executables.value : source2Executables.value;
 });
+const currentExecutables = computed<SourcedExecutable[]>(() => {
+    const rows = baseExecutables.value;
+    const extraRows: SourcedExecutable[] = [];
+    for (const candidate of getProcessCandidateExecutables(props.game)) {
+        if (!isExecutableActiveRunning(candidate)) continue;
+        const launchPayload = getExecutableLaunchPayload(candidate);
+        if (rows.some(row => matchesExecutableRecord(row, launchPayload))
+            || extraRows.some(row => matchesExecutableRecord(row, launchPayload))) continue;
+        const sourceNumber: 1 | 2 = /^2\.Source(?:[\\/]|$)/i.test(launchPayload.path ?? '') ? 2 : 1;
+        extraRows.push({
+            ...candidate,
+            ...launchPayload,
+            sourceNumber,
+        });
+    }
+    return extraRows.length ? [...rows, ...extraRows] : rows;
+});
 const hasNoDiscordRecords = computed(() => source1Executables.value.length === 0);
 const shouldShowGeneratedWarning = computed(() => currentExecutables.value.some(e => e.sourceNumber === 2));
+
+function matchesExecutableRecord(record: GameExecutable, launchPayload: GameExecutable): boolean {
+    return executablePathsEqual(record.path ?? '', launchPayload.path ?? '')
+        && ((record.filename ?? record.name) ?? '').toLowerCase()
+            === ((launchPayload.filename ?? launchPayload.name) ?? '').toLowerCase();
+}
 
 function isExecutableActiveRunning(executable: GameExecutable): boolean {
     const launchPayload = getExecutableLaunchPayload(executable);
     if (gameActions?.isExecutableRunning(launchPayload)) {
         return true;
     }
-    const existing = props.game.executables?.find(e =>
-        (e.path ?? '').toLowerCase() === (launchPayload.path ?? '').toLowerCase() &&
-        (e.filename ?? e.name).toLowerCase() === (launchPayload.filename ?? launchPayload.name).toLowerCase()
+    const matching = (props.game.executables || []).filter(record =>
+        matchesExecutableRecord(record, launchPayload)
     );
-    return existing?.is_running ?? executable.is_running ?? false;
+    if (matching.length > 0) {
+        return matching.some(record => record.is_running);
+    }
+    return executable.is_running ?? false;
 }
 
 function isExecutableActiveInstalled(executable: GameExecutable): boolean {
@@ -56,11 +83,13 @@ function isExecutableActiveInstalled(executable: GameExecutable): boolean {
     if (gameActions?.isGameExecutableInstalled(launchPayload)) {
         return true;
     }
-    const existing = props.game.executables?.find(e =>
-        (e.path ?? '').toLowerCase() === (launchPayload.path ?? '').toLowerCase() &&
-        (e.filename ?? e.name).toLowerCase() === (launchPayload.filename ?? launchPayload.name).toLowerCase()
+    const matching = (props.game.executables || []).filter(record =>
+        matchesExecutableRecord(record, launchPayload)
     );
-    return existing?.is_installed ?? executable.is_installed ?? false;
+    if (matching.length > 0) {
+        return matching.some(record => record.is_installed);
+    }
+    return executable.is_installed ?? false;
 }
 
 function getSourceBadgeText(executable: SourcedExecutable): string {
@@ -140,9 +169,9 @@ function handleLaunch(executable: GameExecutable) {
 
         <div v-else class="text-xs mt-2">
             <div v-for="(executable) in currentExecutables" :key="`${executable.sourceNumber}-${executable.path}-${executable.name}`"
-                class="grid grid-cols-[auto_1fr_auto] gap-2 items-center mb-2 w-full">
+                class="grid grid-cols-[max-content_minmax(0,1fr)_auto] gap-2 items-center mb-2 w-full">
 
-                <div class="w-24 max-w-[100px]">
+                <div class="whitespace-nowrap">
                     <div
                         class="bg-indigo-100 dark:bg-indigo-950/60 border border-indigo-300 dark:border-indigo-800 text-indigo-900 dark:text-indigo-200 rounded-full px-2 py-0.5 w-fit text-[11px] font-semibold cursor-help transition-all hover:scale-105 shadow-sm"
                         :title="getSourceTooltip(executable)"

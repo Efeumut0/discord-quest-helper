@@ -14,7 +14,7 @@ import Fuse from 'fuse.js';
 import { useGlobalState } from '@/composables/state';
 import TimedNotification from '@/components/TimedNotification.vue';
 import { LoaderCircle, Minus, Play, Plus, Square, Target } from '@lucide/vue';
-import { getExecutableLaunchPayload, getProcessCandidateExecutables, getExecutablePath, getExecutableFilename } from '@/utils/game-executables';
+import { getExecutableLaunchPayload, getProcessCandidateExecutables, getExecutablePath, getExecutableFilename, executablePathsEqual, normalizeExecutablePath } from '@/utils/game-executables';
 import { useSearchPriority } from '@/composables/search-priority';
 import { friendlyError } from '@/composables/friendly-errors';
 import { buildActiveQuestCatalog } from '@/utils/active-quest-catalog';
@@ -233,7 +233,7 @@ function normalizeProcessKeyPart(value: string | undefined) {
 function processStatusKey(appId: string, executablePath: string | undefined, executableName: string | undefined) {
     return [
         normalizeProcessKeyPart(appId),
-        normalizeProcessKeyPart(executablePath),
+        normalizeExecutablePath(executablePath),
         normalizeProcessKeyPart(executableName),
     ].join('\u0001');
 }
@@ -299,30 +299,33 @@ function applyProcessStatuses(statuses: GameProcessStatus[]) {
                 continue;
             }
 
-            const targetPath = (launchExecutable.path ?? '').toLowerCase();
+            const targetPath = launchExecutable.path ?? '';
             const targetFilename = (launchExecutable.filename ?? launchExecutable.name)?.toLowerCase() ?? '';
-            let existingInGame = (game.executables || []).find(e =>
-                (e.path ?? '').toLowerCase() === targetPath &&
-                (e.filename ?? e.name)?.toLowerCase() === targetFilename
+            const matchingExisting = (game.executables || []).filter(e =>
+                executablePathsEqual(e.path ?? '', targetPath) &&
+                ((e.filename ?? e.name) ?? '').toLowerCase() === targetFilename
             );
 
             if (status.installed || status.running) {
-                if (!existingInGame) {
-                    existingInGame = {
+                if (matchingExisting.length === 0) {
+                    game.executables.push({
                         ...executable,
                         path: launchExecutable.path,
                         filename: launchExecutable.filename,
                         is_installed: status.installed,
                         is_running: status.running,
-                    };
-                    game.executables.push(existingInGame);
+                    });
                 } else {
-                    existingInGame.is_installed = status.installed;
-                    existingInGame.is_running = status.running;
+                    for (const existingInGame of matchingExisting) {
+                        existingInGame.is_installed = status.installed;
+                        existingInGame.is_running = status.running;
+                    }
                 }
-            } else if (existingInGame) {
-                existingInGame.is_installed = false;
-                existingInGame.is_running = false;
+            } else {
+                for (const existingInGame of matchingExisting) {
+                    existingInGame.is_installed = false;
+                    existingInGame.is_running = false;
+                }
             }
 
             executable.is_installed = status.installed;
@@ -342,25 +345,33 @@ function applyProcessStatuses(statuses: GameProcessStatus[]) {
     currentlyPlaying.value = firstRunningGameId;
 }
 
+let processSyncPending = false;
+
 async function refreshGameProcessStates() {
     if (isSyncingProcesses.value) {
-        return;
-    }
-
-    const requests = buildProcessQueries();
-    if (requests.length === 0) {
-        currentlyPlaying.value = null;
+        processSyncPending = true;
         return;
     }
 
     isSyncingProcesses.value = true;
     try {
-        const statuses = await invoke<GameProcessStatus[]>('get_game_process_statuses', {
-            requests,
-        });
-        applyProcessStatuses(statuses);
-    } catch (error) {
-        console.warn('Failed to sync game processes:', error);
+        do {
+            processSyncPending = false;
+            const requests = buildProcessQueries();
+            if (requests.length === 0) {
+                currentlyPlaying.value = null;
+                continue;
+            }
+
+            try {
+                const statuses = await invoke<GameProcessStatus[]>('get_game_process_statuses', {
+                    requests,
+                });
+                applyProcessStatuses(statuses);
+            } catch (error) {
+                console.warn('Failed to sync game processes:', error);
+            }
+        } while (processSyncPending);
     } finally {
         isSyncingProcesses.value = false;
     }
@@ -384,20 +395,20 @@ async function discoverRunningGeneratedGames() {
                 if (!dbGame) {
                     continue;
                 }
-                game = createListGame(dbGame);
-                gameList.value.push(game);
+                gameList.value.push(createListGame(dbGame));
+                game = gameList.value[gameList.value.length - 1];
                 changed = true;
             }
 
-            const targetPath = (process.path ?? '').toLowerCase();
-            const targetFilename = (process.executable_name ?? '')?.toLowerCase() ?? '';
-            let existingExe = (game.executables || []).find(e =>
-                (e.path ?? '').toLowerCase() === targetPath &&
-                (e.filename ?? e.name)?.toLowerCase() === targetFilename
+            const targetPath = process.path ?? '';
+            const targetFilename = (process.executable_name ?? '').toLowerCase();
+            const matchingExisting = (game.executables || []).filter(e =>
+                executablePathsEqual(e.path ?? '', targetPath) &&
+                ((e.filename ?? e.name) ?? '').toLowerCase() === targetFilename
             );
 
-            if (!existingExe) {
-                existingExe = {
+            if (matchingExisting.length === 0) {
+                game.executables.push({
                     name: process.executable_name,
                     filename: process.executable_name,
                     path: process.path,
@@ -405,12 +416,13 @@ async function discoverRunningGeneratedGames() {
                     is_launcher: false,
                     is_installed: true,
                     is_running: true,
-                };
-                game.executables.push(existingExe);
+                });
                 changed = true;
             } else {
-                existingExe.is_installed = true;
-                existingExe.is_running = true;
+                for (const existingExe of matchingExisting) {
+                    existingExe.is_installed = true;
+                    existingExe.is_running = true;
+                }
             }
             game.is_running = true;
             game.is_installed = true;
@@ -591,13 +603,13 @@ function isGameInstalled(game: Game | null) {
 }
 
 function findExecutableItem(executables: GameExecutable[], target: GameExecutable): GameExecutable | undefined {
-    const targetPath = (target.path ?? getExecutablePath(target) ?? '').toLowerCase();
+    const targetPath = target.path ?? getExecutablePath(target) ?? '';
     const targetFilename = (target.filename ?? getExecutableFilename(target) ?? target.name)?.toLowerCase() ?? '';
 
     return (executables || []).find(exe => {
-        const exePath = (exe.path ?? getExecutablePath(exe) ?? '').toLowerCase();
+        const exePath = exe.path ?? getExecutablePath(exe) ?? '';
         const exeFilename = (exe.filename ?? getExecutableFilename(exe) ?? exe.name)?.toLowerCase() ?? '';
-        return exePath === targetPath && exeFilename === targetFilename;
+        return executablePathsEqual(exePath, targetPath) && exeFilename === targetFilename;
     });
 }
 
@@ -610,14 +622,17 @@ async function createDummyGame(game: Game | null, executable: GameExecutable) {
     if (gameToInstall) {
         let executableItem = findExecutableItem(gameToInstall.executables, executable);
         if (!executableItem) {
-            executableItem = {
+            gameToInstall.executables.push({
                 ...executable,
                 path: executable.path ?? getExecutablePath(executable),
                 filename: executable.filename ?? getExecutableFilename(executable),
                 is_installed: false,
                 is_running: false,
-            };
-            gameToInstall.executables.push(executableItem);
+            });
+            executableItem = findExecutableItem(gameToInstall.executables, executable);
+        }
+        if (!executableItem) {
+            return;
         }
 
         const payload =  {
@@ -662,14 +677,17 @@ async function playGame({game, executable}: {game: Game, executable: GameExecuta
         if (gameToPlay) {
             let executableItem = findExecutableItem(gameToPlay.executables, executable);
             if (!executableItem) {
-                executableItem = {
+                gameToPlay.executables.push({
                     ...executable,
                     path: executable.path ?? getExecutablePath(executable),
                     filename: executable.filename ?? getExecutableFilename(executable),
                     is_installed: true,
                     is_running: false,
-                };
-                gameToPlay.executables.push(executableItem);
+                });
+                executableItem = findExecutableItem(gameToPlay.executables, executable);
+            }
+            if (!executableItem) {
+                return;
             }
 
             const payload =  {
@@ -700,18 +718,20 @@ async function stopPlaying({game, executable}: {game: Game, executable: GameExec
     const gameToPlay = gameList.value.find(g => g.uid === gameUid || g.id === game.id);
     if (gameToPlay) {
         let executableItem = findExecutableItem(gameToPlay.executables, executable);
+        let stopped = false;
         try {
             await invoke('stop_process', {
                 exec_name: executable.filename || getExecutableFilename(executable) || '',
                 app_id: gameToPlay.id,
                 path: executable.path ?? getExecutablePath(executable) ?? '',
             });
+            stopped = true;
             addLog('info', `${t('home.logStoppedGame')} ${game.name}`);
             addLog('info', `${t('home.logStoppedExecutable')} ${executable.name}`);
         } catch (error) {
             addLog('error', `${t('home.logStopFailed')} ${errorMessage(error)}`);
         } finally {
-            if (executableItem) {
+            if (stopped && executableItem) {
                 executableItem.is_running = false;
             }
             await refreshGameProcessStates();
@@ -741,7 +761,10 @@ async function startAllGames() {
             if (isStreamOnlyGame(game)) continue;
             const candidates = getAllCandidateExecutables(game);
             if (candidates.some(e => e.is_running || isExecutableRunning(e))) continue;
-            const executable = candidates[0];
+            const executable = candidates.find(e =>
+                e.is_launcher === false
+                && !/^2\.Source(?:\/|$)/i.test((e.path ?? '').replace(/\\/g, '/'))
+            ) ?? candidates[0];
             if (!executable || executable.is_running || isExecutableRunning(executable)) continue;
             try {
                 const launchExecutable = getExecutableLaunchPayload(executable);
@@ -750,7 +773,6 @@ async function startAllGames() {
                 } else {
                     await installAndPlay({ game, executable: launchExecutable });
                 }
-                await refreshGameProcessStates();
             } catch (error) {
                 addLog('error', `${game.name}: ${errorMessage(error)}`);
             }

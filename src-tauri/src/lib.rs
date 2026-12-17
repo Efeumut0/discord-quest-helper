@@ -15,7 +15,7 @@ mod rpc;
 mod runner;
 mod updates;
 
-const SEARCH_PRIORITY_TARGET_DEFAULT_COUNT: u32 = 2000;
+const SEARCH_PRIORITY_TARGET_DEFAULT_COUNT: u32 = 100;
 const SEARCH_PRIORITY_TARGET_MIN_COUNT: u32 = 100;
 const SEARCH_PRIORITY_TARGET_MAX_COUNT: u32 = 5000;
 const STEAM_TOP_SELLERS_MAX_COUNT: u32 = SEARCH_PRIORITY_TARGET_MAX_COUNT;
@@ -1596,6 +1596,78 @@ fn game_candidate_names(game: &ActiveQuestGameCatalogItem) -> Vec<&str> {
         .collect()
 }
 
+fn is_variant_marker_token(token: &str) -> bool {
+    if token.chars().any(|character| character.is_ascii_digit()) {
+        return true;
+    }
+    matches!(
+        token,
+        "demo"
+            | "test"
+            | "testing"
+            | "playtest"
+            | "ptr"
+            | "beta"
+            | "alpha"
+            | "trial"
+            | "preview"
+            | "public"
+            | "server"
+            | "dev"
+            | "early"
+            | "access"
+            | "remaster"
+            | "remastered"
+            | "remake"
+            | "sequel"
+            | "ii"
+            | "iii"
+            | "iv"
+            | "v"
+            | "vi"
+            | "vii"
+            | "viii"
+            | "ix"
+            | "x"
+            | "xi"
+            | "xii"
+    )
+}
+
+/// "Season 8" or "Update 4.5" names live content of the same game, so the number
+/// after such a word does not mark a different game the way "Starfall 2" does.
+fn tokens_without_season_numbers(text: &str) -> HashSet<&str> {
+    let mut tokens = HashSet::new();
+    let mut after_season_word = false;
+    for token in text.split_whitespace() {
+        if matches!(token, "season" | "sezon" | "update" | "patch" | "version") {
+            after_season_word = true;
+        } else if after_season_word && is_number_token(token) {
+            continue;
+        } else {
+            after_season_word = false;
+        }
+        tokens.insert(token);
+    }
+    tokens
+}
+
+fn is_number_token(token: &str) -> bool {
+    token.chars().all(|character| character.is_ascii_digit())
+        || matches!(
+            token,
+            "i" | "ii" | "iii" | "iv" | "v" | "vi" | "vii" | "viii" | "ix" | "x" | "xi" | "xii"
+        )
+}
+
+fn has_ambiguous_variant_difference(quest_text: &str, candidate_text: &str) -> bool {
+    let quest_tokens = tokens_without_season_numbers(quest_text);
+    let candidate_tokens = tokens_without_season_numbers(candidate_text);
+    quest_tokens
+        .symmetric_difference(&candidate_tokens)
+        .any(|token| is_variant_marker_token(token))
+}
+
 fn score_quest_name_against_game(
     quest_name: &str,
     game: &ActiveQuestGameCatalogItem,
@@ -1617,6 +1689,7 @@ fn score_quest_name_against_game(
         for candidate_name in game_candidate_names(game) {
             let candidate_text = normalize_game_match_text(candidate_name);
             if candidate_text.chars().count() >= 5
+                && !has_ambiguous_variant_difference(&quest_text, &candidate_text)
                 && (candidate_text.starts_with(&quest_text)
                     || quest_text.starts_with(&candidate_text))
             {
@@ -1628,6 +1701,10 @@ fn score_quest_name_against_game(
     let quest_tokens = meaningful_match_tokens(quest_name);
     if !quest_tokens.is_empty() {
         for candidate_name in game_candidate_names(game) {
+            let candidate_text = normalize_game_match_text(candidate_name);
+            if has_ambiguous_variant_difference(&quest_text, &candidate_text) {
+                continue;
+            }
             let candidate_tokens = meaningful_match_tokens(candidate_name);
             let shared_tokens = quest_tokens
                 .intersection(&candidate_tokens)
@@ -1642,6 +1719,10 @@ fn score_quest_name_against_game(
 
     if quest_key.chars().count() >= 8 {
         for candidate_name in game_candidate_names(game) {
+            let candidate_text = normalize_game_match_text(candidate_name);
+            if has_ambiguous_variant_difference(&quest_text, &candidate_text) {
+                continue;
+            }
             let candidate_key = normalize_game_lookup_text(candidate_name);
             if candidate_key.chars().count() >= 8
                 && (candidate_key.contains(&quest_key) || quest_key.contains(&candidate_key))
@@ -1761,6 +1842,10 @@ fn match_active_quest_game(
                 best_match_with_exe =
                     Some(better_active_quest_match(best_match_with_exe, candidate));
             }
+            continue;
+        }
+        if by_name.contains_key(&key) {
+            continue;
         }
 
         for game in by_id.values() {
@@ -2730,16 +2815,40 @@ fn run_bulk_game_process(handle: AppHandle, app_dir: PathBuf, mode: String) -> R
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn create_fake_game_executable(
+#[cfg(target_os = "windows")]
+async fn fetch_icon_bytes(
+    client: &reqwest::Client,
+    app_id: &str,
+    icon_hash: &str,
+) -> Option<Vec<u8>> {
+    if icon_hash.trim().is_empty() {
+        return None;
+    }
+    let icon_url = format!(
+        "https://cdn.discordapp.com/app-icons/{}/{}.png?size=256",
+        app_id, icon_hash
+    );
+    match client.get(&icon_url).send().await {
+        Ok(response) => match response.error_for_status() {
+            Ok(response) => response
+                .bytes()
+                .await
+                .ok()
+                .filter(|bytes| is_valid_icon_png(bytes))
+                .map(|bytes| bytes.to_vec()),
+            Err(_) => None,
+        },
+        Err(_) => None,
+    }
+}
+
+fn prepare_fake_game_executable(
     app_dir: &Path,
-    name: &str,
     path: &str,
     executable_name: &str,
     app_id: &str,
-    icon_hash: &str,
-) -> Result<String, String> {
-    let rpc_application_id = rpc_application_for_source(path, app_id)?;
+) -> Result<(PathBuf, PathBuf, Option<String>), String> {
+    let rpc_application_id = rpc_application_for_source(path, app_id)?.map(ToOwned::to_owned);
     let game_folder_path =
         generated_game_folder(app_dir, app_id)?.join(safe_relative_path(path, "game path")?);
     let executable_name = safe_path_segment(executable_name, "exe name")?;
@@ -2754,69 +2863,104 @@ async fn create_fake_game_executable(
     let target_executable_path = game_folder_path.join(&executable_name);
 
     match write_embedded_file(&target_executable_path, EMBEDDED_RUNNER_EXE, "Game exe") {
-        Ok(()) => {
-            let icon_url = if icon_hash.trim().is_empty() {
-                None
-            } else {
-                Some(format!(
-                    "https://cdn.discordapp.com/app-icons/{}/{}.png?size=256",
-                    app_id, icon_hash
-                ))
-            };
-
-            #[cfg(target_os = "windows")]
-            {
-                let icon_bytes = if let Some(icon_url) = icon_url {
-                    // Use a dedicated client with an explicit timeout to avoid hanging
-                    // game creation when the Discord CDN is slow or unresponsive.
-                    let icon_client = reqwest::Client::builder()
-                        .timeout(std::time::Duration::from_secs(10))
-                        .build()
-                        .map_err(|error| {
-                            format!("Icon HTTP client could not be initialized: {error}")
-                        })?;
-                    match icon_client.get(&icon_url).send().await {
-                        Ok(response) => match response.error_for_status() {
-                            Ok(response) => response
-                                .bytes()
-                                .await
-                                .ok()
-                                .filter(|bytes| is_valid_icon_png(bytes)),
-                            Err(_) => None,
-                        },
-                        Err(_) => None,
-                    }
-                } else {
-                    None
-                };
-
-                let icon_bytes_ref = icon_bytes.as_ref().map(|bytes| bytes.as_ref());
-                exe_icon::set_metadata(
-                    &target_executable_path,
-                    name,
-                    rpc_application_id,
-                    icon_bytes_ref,
-                )?;
-            }
-
-            #[cfg(not(target_os = "windows"))]
-            {
-                if !name.is_empty() {
-                    let _ = std::fs::write(game_folder_path.join("activity-title.txt"), name);
-                }
-            }
-
-            store_generated_game_names(
-                app_dir,
-                HashMap::from([(app_id.to_string(), name.to_string())]),
-            )?;
-            Ok(format!(
-                "Dummy executable copied to: {:?}",
-                target_executable_path
-            ))
-        }
+        Ok(()) => Ok((game_folder_path, target_executable_path, rpc_application_id)),
         Err(e) => Err(format!("Failed to create dummy executable: {}", e)),
     }
+}
+
+fn finalize_fake_game_executable(
+    app_dir: &Path,
+    game_folder_path: &Path,
+    target_executable_path: &Path,
+    name: &str,
+    app_id: &str,
+    rpc_application_id: Option<&str>,
+    icon_bytes: Option<&[u8]>,
+) -> Result<String, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = game_folder_path;
+        exe_icon::set_metadata(target_executable_path, name, rpc_application_id, icon_bytes)?;
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (target_executable_path, rpc_application_id, icon_bytes);
+        if !name.is_empty() {
+            let _ = std::fs::write(game_folder_path.join("activity-title.txt"), name);
+        }
+    }
+
+    store_generated_game_names(
+        app_dir,
+        HashMap::from([(app_id.to_string(), name.to_string())]),
+    )?;
+    Ok(format!(
+        "Dummy executable copied to: {:?}",
+        target_executable_path
+    ))
+}
+
+fn create_fake_game_executable_with_icon(
+    app_dir: &Path,
+    name: &str,
+    path: &str,
+    executable_name: &str,
+    app_id: &str,
+    icon_bytes: Option<&[u8]>,
+) -> Result<String, String> {
+    let (game_folder_path, target_executable_path, rpc_application_id) =
+        prepare_fake_game_executable(app_dir, path, executable_name, app_id)?;
+    finalize_fake_game_executable(
+        app_dir,
+        &game_folder_path,
+        &target_executable_path,
+        name,
+        app_id,
+        rpc_application_id.as_deref(),
+        icon_bytes,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn create_fake_game_executable(
+    app_dir: &Path,
+    name: &str,
+    path: &str,
+    executable_name: &str,
+    app_id: &str,
+    icon_hash: &str,
+) -> Result<String, String> {
+    let (game_folder_path, target_executable_path, rpc_application_id) =
+        prepare_fake_game_executable(app_dir, path, executable_name, app_id)?;
+
+    #[cfg(target_os = "windows")]
+    let icon_bytes = if icon_hash.trim().is_empty() {
+        None
+    } else {
+        // Use a dedicated client with an explicit timeout to avoid hanging
+        // game creation when the Discord CDN is slow or unresponsive.
+        let icon_client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .map_err(|error| format!("Icon HTTP client could not be initialized: {error}"))?;
+        fetch_icon_bytes(&icon_client, app_id, icon_hash).await
+    };
+    #[cfg(not(target_os = "windows"))]
+    let icon_bytes: Option<Vec<u8>> = {
+        let _ = icon_hash;
+        None
+    };
+
+    finalize_fake_game_executable(
+        app_dir,
+        &game_folder_path,
+        &target_executable_path,
+        name,
+        app_id,
+        rpc_application_id.as_deref(),
+        icon_bytes.as_deref(),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2963,6 +3107,50 @@ async fn create_active_quest_games(
     });
     let matched_game_count = matched_games.len();
 
+    #[cfg(target_os = "windows")]
+    let icons_by_app_id = {
+        let mut icons = HashMap::new();
+        if let Ok(icon_client) = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+        {
+            let semaphore = Arc::new(tokio::sync::Semaphore::new(4));
+            let mut icon_tasks = Vec::new();
+            for matched_game in &matched_games {
+                if !matched_game
+                    .game
+                    .executables
+                    .iter()
+                    .any(|executable| split_catalog_executable(executable).is_some())
+                {
+                    continue;
+                }
+                let icon_hash = matched_game.game.icon_hash.clone().unwrap_or_default();
+                if icon_hash.trim().is_empty() {
+                    continue;
+                }
+                let Ok(permit) = semaphore.clone().acquire_owned().await else {
+                    break;
+                };
+                let icon_client = icon_client.clone();
+                let app_id = matched_game.game.id.clone();
+                icon_tasks.push(tokio::spawn(async move {
+                    let _permit = permit;
+                    let bytes = fetch_icon_bytes(&icon_client, &app_id, &icon_hash).await;
+                    (app_id, bytes)
+                }));
+            }
+            for task in icon_tasks {
+                if let Ok((app_id, Some(bytes))) = task.await {
+                    icons.insert(app_id, bytes);
+                }
+            }
+        }
+        icons
+    };
+    #[cfg(not(target_os = "windows"))]
+    let icons_by_app_id: HashMap<String, Vec<u8>> = HashMap::new();
+
     let mut created_games = Vec::new();
     let mut created_executable_count = 0usize;
     let mut skipped_executable_count = 0usize;
@@ -2970,22 +3158,21 @@ async fn create_active_quest_games(
 
     for matched_game in matched_games {
         let game = matched_game.game;
+        let icon_bytes = icons_by_app_id.get(&game.id).map(Vec::as_slice);
         let mut executable_count = 0usize;
         for executable in &game.executables {
             let Some((path, executable_name)) = split_catalog_executable(executable) else {
                 skipped_executable_count += 1;
                 continue;
             };
-            match create_fake_game_executable(
+            match create_fake_game_executable_with_icon(
                 &app_dir,
                 &game.name,
                 &format!("1.Source/{path}"),
                 &executable_name,
                 &game.id,
-                game.icon_hash.as_deref().unwrap_or_default(),
-            )
-            .await
-            {
+                icon_bytes,
+            ) {
                 Ok(_) => {
                     executable_count += 1;
                     created_executable_count += 1;
@@ -4249,6 +4436,110 @@ mod tests {
             matched.is_none(),
             "Do not substitute an unrelated game or force App ID RPC"
         );
+    }
+
+    fn test_quest(name: &str, application_ids: Vec<String>) -> ActiveQuestInfo {
+        ActiveQuestInfo {
+            id: "test-quest".to_string(),
+            name: name.to_string(),
+            application_ids,
+            game_names: Vec::new(),
+            expires_at: 1800000000,
+            starts_at: 0,
+            reward: None,
+            publisher: None,
+            hero_image: None,
+            hero_video: None,
+            play_task: true,
+            stream_task: false,
+        }
+    }
+
+    fn test_game(id: &str, name: &str, executable: Option<&str>) -> ActiveQuestGameCatalogItem {
+        ActiveQuestGameCatalogItem {
+            id: id.to_string(),
+            name: name.to_string(),
+            icon_hash: None,
+            aliases: Vec::new(),
+            executables: executable
+                .into_iter()
+                .map(|name| ActiveQuestGameExecutable {
+                    name: name.to_string(),
+                    os: "win32".to_string(),
+                    requires_risk_acceptance: false,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn test_app_id_match_takes_priority_over_similar_name() {
+        let quest = test_quest("Starfall Demo", vec!["game-a".to_string()]);
+        let games = vec![
+            test_game("game-a", "Starfall", Some("starfall.exe")),
+            test_game("game-b", "Starfall Demo", Some("starfalldemo.exe")),
+        ];
+        let (by_id, by_name) = build_active_game_maps(games);
+        let matched = match_active_quest_game(&quest, &by_id, &by_name).unwrap();
+        assert_eq!(matched.game.id, "game-a");
+        assert_eq!(matched.method, "app_id");
+    }
+
+    #[test]
+    fn test_name_fallback_rejects_demo_test_and_sequel_variants() {
+        for variant in ["Starfall Demo", "Starfall Test Server", "Starfall 2"] {
+            let quest = test_quest("Starfall", Vec::new());
+            let games = vec![test_game("variant", variant, Some("variant.exe"))];
+            let (by_id, by_name) = build_active_game_maps(games);
+            assert!(
+                match_active_quest_game(&quest, &by_id, &by_name).is_none(),
+                "{variant} must not be matched for a quest named Starfall"
+            );
+
+            let games = vec![
+                test_game("exact-without-exe", "Starfall", None),
+                test_game("variant", variant, Some("variant.exe")),
+            ];
+            let (by_id, by_name) = build_active_game_maps(games);
+            assert!(
+                match_active_quest_game(&quest, &by_id, &by_name).is_none(),
+                "{variant} must not replace the exact catalog entry without an executable"
+            );
+        }
+    }
+
+    #[test]
+    fn test_name_fallback_accepts_season_numbers_but_not_sequels() {
+        for name in [
+            "Starfall Season 8",
+            "Starfall: Season 4.5",
+            "Starfall Season IV",
+        ] {
+            let quest = test_quest(name, Vec::new());
+            let games = vec![
+                test_game("starfall", "Starfall", Some("starfall.exe")),
+                test_game("sequel", "Starfall 2", Some("starfall2.exe")),
+            ];
+            let (by_id, by_name) = build_active_game_maps(games);
+            let matched = match_active_quest_game(&quest, &by_id, &by_name)
+                .unwrap_or_else(|| panic!("{name} must match Starfall"));
+            assert_eq!(matched.game.id, "starfall", "{name}");
+        }
+
+        let quest = test_quest("Starfall 2 Season 8", Vec::new());
+        let games = vec![test_game("starfall", "Starfall", Some("starfall.exe"))];
+        let (by_id, by_name) = build_active_game_maps(games);
+        assert!(match_active_quest_game(&quest, &by_id, &by_name).is_none());
+    }
+
+    #[test]
+    fn test_name_fallback_still_matches_safe_quest_suffix() {
+        let quest = test_quest("Starfall Quest", Vec::new());
+        let games = vec![test_game("starfall", "Starfall", Some("starfall.exe"))];
+        let (by_id, by_name) = build_active_game_maps(games);
+        let matched = match_active_quest_game(&quest, &by_id, &by_name).unwrap();
+        assert_eq!(matched.game.id, "starfall");
+        assert_eq!(matched.method, "prefix_name");
     }
 
     #[test]

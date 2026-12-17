@@ -19,6 +19,17 @@ export function getExecutablePath(executable: GameExecutable) {
     return allSections.slice(0, -1).join(PATH_SEP);
 }
 
+export function normalizeExecutablePath(path: string | null | undefined) {
+    return (path ?? '')
+        .replace(/\\/g, '/')
+        .replace(/^\/+|\/+$/g, '')
+        .toLowerCase();
+}
+
+export function executablePathsEqual(a: string | null | undefined, b: string | null | undefined) {
+    return normalizeExecutablePath(a) === normalizeExecutablePath(b);
+}
+
 export function getExecutableFilename(executable: GameExecutable) {
     return (executable.name || '').split(/\\|\//).pop();
 }
@@ -55,7 +66,7 @@ export function getSourceExecutables(game: Game, sourceNumber: 1 | 2): SourcedEx
         ...executable,
         path: (executable.path || getExecutablePath(executable)).replace(/^1\.Source(?:[/\\]|$)/i, ''),
     })).filter(executable => {
-        const key = `${executable.path}/${getExecutableFilename(executable)}`.replace(/\\/g, '/').toLowerCase();
+        const key = `${normalizeExecutablePath(executable.path)}/${(getExecutableFilename(executable) ?? '').toLowerCase()}`;
         if (seen.has(key)) return false;
         seen.add(key);
         return true;
@@ -70,7 +81,7 @@ export function getSourceExecutables(game: Game, sourceNumber: 1 | 2): SourcedEx
         const payload = getExecutableLaunchPayload(executable);
         const path = `${sourceNumber}.Source${payload.path ? `/${payload.path}` : ''}`.replace(/\\/g, '/');
         const existing = (game.executables || []).find(item =>
-            (item.path ?? '').replace(/\\/g, '/').toLowerCase() === path.toLowerCase()
+            executablePathsEqual(item.path, path)
             && (item.filename ?? getExecutableFilename(item))?.toLowerCase() === payload.filename?.toLowerCase(),
         );
         return {

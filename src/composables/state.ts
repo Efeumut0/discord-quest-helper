@@ -6,7 +6,7 @@ import { createGlobalState } from '@vueuse/core'
 import { shallowRef } from 'vue'
 import type { ShallowRef } from 'vue'
 
-export const SEARCH_PRIORITY_TARGET_DEFAULT = 2000
+export const SEARCH_PRIORITY_TARGET_DEFAULT = 100
 export const SEARCH_PRIORITY_TARGET_MIN = 100
 export const SEARCH_PRIORITY_TARGET_MAX = 5000
 

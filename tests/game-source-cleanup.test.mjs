@@ -5,7 +5,10 @@ const source = readFileSync(new URL('../src/utils/game-executables.ts', import.m
 const code = ts.transpileModule(source.replace("import { EXECUTABLE_OS } from '@/constants/constants';", "const EXECUTABLE_OS = { WINDOWS: 'win32', LINUX: 'linux', DARWIN: 'darwin' };"), { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText;
 const exports = {};
 new Function('exports', code)(exports);
-const { getPlayableExecutables, getSourceExecutables } = exports;
+const { getPlayableExecutables, getSourceExecutables, executablePathsEqual } = exports;
+assert.equal(executablePathsEqual('1.source\\a\\b', '1.Source/a/b'), true);
+assert.equal(executablePathsEqual('\\1.Source/a/b\\', '1.source\\a\\b'), true);
+assert.equal(executablePathsEqual('1.Source/a', '1.Source/b'), false);
 const exe = (name, path = '', extra = {}) => ({ name, path, os: 'win32', is_launcher: false, ...extra });
 const game = { id: '123', name: 'GameName', executables: [] };
 assert.deepEqual(getPlayableExecutables(game).map(e => e.filename), ['GameName.exe', 'GameName-Win64-Shipping.exe']);
@@ -126,3 +129,119 @@ const startAllBothKinds = buildStartAll([bothKindsGame], [{ ...exe('real.exe', '
 await startAllBothKinds();
 assert.equal(starts, 1, 'a game that also carries a play quest must still start');
 console.log('HomeView start-all skips stream-only quest games.');
+
+starts = 0;
+refreshes = 0;
+const launchedExecutables = [];
+const launcherGame = { ...game, is_installed: true };
+const launcherCandidates = [
+    { ...exe('launcher.exe', '1.Source'), is_launcher: true, is_installed: true, is_running: false },
+    { ...exe('game.exe', '1.Source'), is_launcher: false, is_installed: true, is_running: false },
+];
+const startAllWithLauncher = new Function('isStartingAllGames', 'isStoppingAllGames', 'gameList', 'isStreamOnlyGame', 'getAllCandidateExecutables', 'isExecutableRunning', 'getExecutableLaunchPayload', 'playGame', 'installAndPlay', 'refreshGameProcessStates', 'addLog', 'errorMessage', `${startAllCode}; return startAllGames;`)(
+    { value: false }, { value: false }, { value: [launcherGame] }, isStreamOnlyGame,
+    () => launcherCandidates,
+    () => false, exports.getExecutableLaunchPayload,
+    async ({ executable }) => { launchedExecutables.push(executable); }, async ({ executable }) => { launchedExecutables.push(executable); }, async () => { refreshes++; },
+    () => {}, String,
+);
+await startAllWithLauncher();
+assert.equal(launchedExecutables.length, 1);
+assert.equal(launchedExecutables[0].filename, 'game.exe', 'start-all must prefer a non-launcher executable');
+assert.equal(refreshes, 1, 'start-all must refresh process states only once at the end');
+
+starts = 0;
+refreshes = 0;
+const fallbackExecutables = [];
+const launcherOnlyCandidates = [
+    { ...exe('launcher.exe', '1.Source'), is_launcher: true, is_installed: true, is_running: false },
+    { ...exe('generated.exe', '2.Source'), is_launcher: false, is_installed: true, is_running: false },
+];
+const startAllLauncherOnly = new Function('isStartingAllGames', 'isStoppingAllGames', 'gameList', 'isStreamOnlyGame', 'getAllCandidateExecutables', 'isExecutableRunning', 'getExecutableLaunchPayload', 'playGame', 'installAndPlay', 'refreshGameProcessStates', 'addLog', 'errorMessage', `${startAllCode}; return startAllGames;`)(
+    { value: false }, { value: false }, { value: [launcherGame] }, isStreamOnlyGame,
+    () => launcherOnlyCandidates,
+    () => false, exports.getExecutableLaunchPayload,
+    async ({ executable }) => { fallbackExecutables.push(executable); }, async ({ executable }) => { fallbackExecutables.push(executable); }, async () => { refreshes++; },
+    () => {}, String,
+);
+await startAllLauncherOnly();
+assert.equal(fallbackExecutables.length, 1);
+assert.equal(fallbackExecutables[0].filename, 'launcher.exe', 'start-all must keep the first catalog executable when it is the only real one');
+
+starts = 0;
+refreshes = 0;
+const twoGamesLaunch = [];
+const twoGamesStartAll = new Function('isStartingAllGames', 'isStoppingAllGames', 'gameList', 'isStreamOnlyGame', 'getAllCandidateExecutables', 'isExecutableRunning', 'getExecutableLaunchPayload', 'playGame', 'installAndPlay', 'refreshGameProcessStates', 'addLog', 'errorMessage', `${startAllCode}; return startAllGames;`)(
+    { value: false }, { value: false }, { value: [{ ...game, id: '1', is_installed: true }, { ...game, id: '2', is_installed: true }] }, isStreamOnlyGame,
+    () => [{ ...exe('game.exe', '1.Source'), is_installed: true, is_running: false }],
+    () => false, exports.getExecutableLaunchPayload,
+    async ({ executable }) => { twoGamesLaunch.push(executable.filename); }, async ({ executable }) => { twoGamesLaunch.push(executable.filename); }, async () => { refreshes++; },
+    () => {}, String,
+);
+await twoGamesStartAll();
+assert.deepEqual(twoGamesLaunch, ['game.exe', 'game.exe']);
+assert.equal(refreshes, 1, 'start-all must not query process states after every game');
+console.log('HomeView start-all prefers non-launch executables and refreshes once.');
+
+const homeFunctions = Object.fromEntries(
+    ['normalizeProcessKeyPart', 'processStatusKey', 'applyProcessStatuses', 'discoverRunningGeneratedGames'].map(name => [
+        name,
+        homeAst.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === name).getText(homeAst),
+    ]),
+);
+const cleanupCode = ts.transpileModule(Object.values(homeFunctions).join('\n'), {
+    compilerOptions: { target: ts.ScriptTarget.ES2020 },
+}).outputText;
+const discoverGame = {
+    id: '123',
+    name: 'GameName',
+    executables: [{
+        name: 'real.exe',
+        filename: 'real.exe',
+        path: '1.source\\bin',
+        os: 'win32',
+        is_launcher: false,
+        is_installed: true,
+        is_running: true,
+    }],
+};
+const discoverState = { value: [discoverGame] };
+const discoverCurrentlyPlaying = { value: null };
+let discoverRefreshes = 0;
+const discoverFunctions = new Function(
+    'isDiscoveringRunningProcesses', 'gameDB', 'invoke', 'gameList', 'createListGame',
+    'EXECUTABLE_OS', 'refreshGameProcessStates', 'currentlyPlaying', 'getAllCandidateExecutables',
+    'getExecutableLaunchPayload', 'executablePathsEqual', 'normalizeExecutablePath',
+    `${cleanupCode}; return { discoverRunningGeneratedGames, applyProcessStatuses };`,
+)(
+    { value: false },
+    { value: [discoverGame] },
+    async command => {
+        assert.equal(command, 'get_running_generated_game_processes');
+        return [{ app_id: '123', path: '1.Source\\bin', executable_name: 'real.exe', full_path: '', process_ids: [1] }];
+    },
+    discoverState,
+    source => ({ ...source, uid: 'test-uid', executables: (source.executables || []).map(executable => ({ ...executable })) }),
+    { WINDOWS: 'win32' },
+    async () => { discoverRefreshes++; },
+    discoverCurrentlyPlaying,
+    discoverStateGame => exports.getProcessCandidateExecutables(discoverStateGame),
+    exports.getExecutableLaunchPayload,
+    exports.executablePathsEqual,
+    exports.normalizeExecutablePath,
+);
+await discoverFunctions.discoverRunningGeneratedGames();
+assert.equal(discoverState.value[0].executables.length, 1, 'discovery must not add a second record for slash/case variants');
+assert.equal(discoverRefreshes, 1);
+discoverFunctions.applyProcessStatuses([{
+    app_id: '123',
+    path: '1.Source/bin',
+    executable_name: 'real.exe',
+    full_path: '',
+    installed: true,
+    running: false,
+    process_ids: [],
+}]);
+assert.ok(discoverState.value[0].executables.every(executable => executable.is_running === false), 'all matching records must be cleared after stop');
+assert.ok(exports.getProcessCandidateExecutables(discoverState.value[0]).every(executable => executable.is_running !== true), 'no candidate may stay running after stop');
+console.log('HomeView discovery and process status updates normalize paths.');
