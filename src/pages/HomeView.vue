@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, useTemplateRef, shallowRef, provide, onMounted, onUnmounted, onActivated, onDeactivated, watch } from 'vue';
+import { ref, computed, useTemplateRef, shallowRef, provide, onMounted, onUnmounted, onActivated, onDeactivated, triggerRef, watch } from 'vue';
 import { onClickOutside, refDebounced } from '@vueuse/core';
 import { useFuse } from '@vueuse/integrations/useFuse'
 import { invoke } from '@tauri-apps/api/core';
@@ -533,6 +533,8 @@ async function createActiveQuestGames() {
                 stream: createdGame.has_stream_quest,
             });
         }
+        // The catalog is not deeply reactive; tell the search about the quest names.
+        triggerRef(gameDB);
 
         if (response.matched_game_count === 0) {
             addLog('warning', t('home.activeQuestNoMatches'));

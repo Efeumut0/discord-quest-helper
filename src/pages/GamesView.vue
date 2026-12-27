@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onActivated, ref, watch } from 'vue';
+import { refDebounced } from '@vueuse/core';
 import { invoke } from '@tauri-apps/api/core';
 import { useFetchGameList } from '@/composables/fetch-gamelist';
 import { useGlobalState } from '@/composables/state';
@@ -26,6 +27,7 @@ const { priorityLookup } = useSearchPriority();
 
 const PAGE_SIZE = 200;
 const searchQuery = ref('');
+const debouncedSearchQuery = refDebounced(searchQuery, 200);
 const sortMode = ref<GameSortMode>('az');
 const creatingGameId = ref<string | null>(null);
 const statusMessage = ref('');
@@ -51,8 +53,11 @@ const jumpInputRef = ref<HTMLInputElement | null>(null);
 
 const isLoading = computed(() => isLoadingBundled.value || isLoadingDiscord.value);
 
+const allGamesSorted = computed(() => rankGames(gameDB.value, '', sortMode.value, priorityLookup.value));
 const rankedGames = computed(() => {
-    return rankGames(gameDB.value, searchQuery.value, sortMode.value, priorityLookup.value);
+    const query = debouncedSearchQuery.value.trim();
+    if (!query) return allGamesSorted.value;
+    return rankGames(gameDB.value, query, sortMode.value, priorityLookup.value);
 });
 
 const totalPages = computed(() => Math.max(1, Math.ceil(rankedGames.value.length / PAGE_SIZE)));
@@ -63,7 +68,11 @@ const pageStart = computed(() => {
 const pageEnd = computed(() => Math.min(currentPage.value * PAGE_SIZE, rankedGames.value.length));
 const pageGames = computed(() => {
     const start = (currentPage.value - 1) * PAGE_SIZE;
-    return rankedGames.value.slice(start, start + PAGE_SIZE);
+    return rankedGames.value.slice(start, start + PAGE_SIZE).map(game => ({
+        game,
+        executables: getSupportedExecutables(game),
+        canCreate: getPlayableExecutables(game).length > 0,
+    }));
 });
 const paginationItems = computed<PaginationItem[]>(() => buildPaginationItems(currentPage.value, totalPages.value));
 
@@ -142,7 +151,7 @@ async function createGameFiles(game: Game) {
     }
 }
 
-watch([searchQuery, sortMode], () => {
+watch([debouncedSearchQuery, sortMode], () => {
     currentPage.value = 1;
     closeJumpInput();
 });
@@ -209,7 +218,7 @@ watch(totalPages, (newTotalPages) => {
             <div v-else>
                 <div class="divide-y divide-gray-200 dark:divide-gray-700">
                     <div
-                        v-for="game in pageGames"
+                        v-for="{ game, executables, canCreate } in pageGames"
                         :key="game.id"
                         class="grid grid-cols-1 gap-4 px-5 py-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,0.85fr)_minmax(0,1.2fr)_18rem] lg:items-center"
                     >
@@ -235,19 +244,19 @@ watch(totalPages, (newTotalPages) => {
                             <div class="mb-1 text-xs font-medium uppercase text-gray-400">
                                 {{ t('games.executables') }}
                             </div>
-                            <div v-if="getSupportedExecutables(game).length" class="flex flex-wrap gap-1">
+                            <div v-if="executables.length" class="flex flex-wrap gap-1">
                                 <span
-                                    v-for="executable in getSupportedExecutables(game).slice(0, 3)"
+                                    v-for="executable in executables.slice(0, 3)"
                                     :key="executable.name"
                                     class="max-w-full truncate rounded-md border border-gray-200 px-2 py-1 font-mono text-xs text-gray-500 dark:border-gray-700 dark:text-gray-400"
                                 >
                                     {{ getExecutableFilename(executable) }}
                                 </span>
                                 <span
-                                    v-if="getSupportedExecutables(game).length > 3"
+                                    v-if="executables.length > 3"
                                     class="rounded-md border border-gray-200 px-2 py-1 text-xs text-gray-500 dark:border-gray-700 dark:text-gray-400"
                                 >
-                                    +{{ getSupportedExecutables(game).length - 3 }}
+                                    +{{ executables.length - 3 }}
                                 </span>
                             </div>
                             <div v-else class="text-xs text-gray-500 dark:text-gray-400" :title="t('sources.description2')">
@@ -262,7 +271,7 @@ watch(totalPages, (newTotalPages) => {
                             <button
                                 type="button"
                                 class="rounded-md bg-indigo-600 px-4 py-2 text-sm text-white hover:bg-indigo-500 disabled:cursor-not-allowed disabled:bg-indigo-400 lg:w-48"
-                                :disabled="creatingGameId !== null || getPlayableExecutables(game).length === 0"
+                                :disabled="creatingGameId !== null || !canCreate"
                                 @click="createGameFiles(game)"
                             >
                                 {{ t(creatingGameId === game.id ? 'games.creating' : generatedGameIds.has(game.id) ? 'games.recreate' : 'games.create') }}

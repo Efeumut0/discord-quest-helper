@@ -1,11 +1,13 @@
 import { Game } from '@/types/types';
-import { tryOnMounted, useAsyncState } from '@vueuse/core';
-import { ref, watch } from 'vue';
+import { createGlobalState, tryOnMounted, useAsyncState } from '@vueuse/core';
+import { markRaw, ref, shallowRef, watch } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import { useGlobalState } from './state';
 import { useNewGames } from './new-games';
+import { warmGameSearch } from '@/utils/search-ranking';
 
-export function useFetchGameList() {
+/** Shared by every page: the list is about 12 MB, so it is downloaded and kept once. */
+export const useFetchGameList = createGlobalState(() => {
     const { addLog } = useGlobalState();
     const { syncNewGames } = useNewGames();
 
@@ -60,7 +62,8 @@ export function useFetchGameList() {
     });
 
     const fetchError = ref<string | null>(null);
-    const gameDB = ref<Game[]>([]);
+    // Not deeply reactive: tracking 25,000 games froze the search.
+    const gameDB = shallowRef<Game[]>([]);
     const allFetchDone = ref(false);
 
     watch(() => isReadyDiscord.value, async (newVal) => {
@@ -72,7 +75,15 @@ export function useFetchGameList() {
     });
 
     let timeoutId: ReturnType<typeof setTimeout> | null = null;
-    async function fetchGameList() {
+    let pendingFetch: Promise<void> | null = null;
+    function fetchGameList() {
+        pendingFetch ??= loadGameList().finally(() => {
+            pendingFetch = null;
+        });
+        return pendingFetch;
+    }
+
+    async function loadGameList() {
         if (timeoutId) {
             clearTimeout(timeoutId);
             timeoutId = null;
@@ -118,7 +129,8 @@ export function useFetchGameList() {
             selectedGameList = [];
         }
 
-        gameDB.value = selectedGameList;
+        gameDB.value = markRaw(selectedGameList);
+        warmGameSearch(selectedGameList);
         addLog(`Using game list from ${selectedSource}. ${selectedGameList.length} entries.`);
 
         if (gameDB.value.length > 0) {
@@ -156,4 +168,4 @@ export function useFetchGameList() {
         isLoadingBundled,
         allFetchDone
     }
-}
+});

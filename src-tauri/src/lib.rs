@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
 
+mod online;
 mod promo_presence;
 mod rpc;
 mod runner;
@@ -1370,31 +1371,18 @@ async fn fetch_quest_source(
     label: &str,
     url: &str,
 ) -> Result<Vec<serde_json::Value>, String> {
-    let response = client
-        .get(url)
-        .send()
+    let bytes = online::get_bytes(client, url)
         .await
         .map_err(|e| format!("{label}: quest list could not be fetched: {e}"))?;
-    if !response.status().is_success() {
-        return Err(format!(
-            "{label}: quest list could not be fetched with HTTP {}",
-            response.status()
-        ));
-    }
-    let value = response
-        .json::<serde_json::Value>()
-        .await
+    let value = serde_json::from_slice::<serde_json::Value>(&bytes)
         .map_err(|e| format!("{label}: quest list could not be read: {e}"))?;
     Ok(quest_items_from_value(&value))
 }
 
 async fn fetch_quest_detail(client: &reqwest::Client, quest_id: &str) -> Option<serde_json::Value> {
     let url = format!("{DISCORD_QUEST_DETAIL_API_BASE}{quest_id}");
-    let response = client.get(url).send().await.ok()?;
-    if !response.status().is_success() {
-        return None;
-    }
-    response.json::<serde_json::Value>().await.ok()
+    let bytes = online::get_bytes(client, &url).await.ok()?;
+    serde_json::from_slice(&bytes).ok()
 }
 
 async fn fetch_active_desktop_quests(
@@ -1404,19 +1392,32 @@ async fn fetch_active_desktop_quests(
         .user_agent(concat!("DiscordQuestHelper/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| format!("Quest client could not be created: {e}"))?;
+    let (public_label, raw_label) = ("Public API", "Raw GitHub Feed");
+    let (public_items, raw_items) = tokio::join!(
+        fetch_quest_source(&client, public_label, QUEST_PUBLIC_API_URL),
+        fetch_quest_source(&client, raw_label, QUEST_RAW_GITHUB_URL),
+    );
+    // Each source knows quests the other one lacks, so losing one quietly drops
+    // games. The last good list of a failed source fills that gap.
     let sources = [
-        ("Public API", QUEST_PUBLIC_API_URL),
-        ("Raw GitHub Feed", QUEST_RAW_GITHUB_URL),
+        (public_label, "quests-public-api.json", public_items),
+        (raw_label, "quests-github.json", raw_items),
     ];
+    let cache_dir = metadata_dir()?;
     let now = now_unix_seconds();
     let mut quests_by_id: HashMap<String, ActiveQuestInfo> = HashMap::new();
     let mut used_sources = Vec::new();
     let mut source_errors = Vec::new();
     let mut pending_detail_ids: HashMap<String, String> = HashMap::new();
 
-    for (label, url) in sources {
-        match fetch_quest_source(&client, label, url).await {
-            Ok(items) => {
+    for (label, cache_file, fresh) in sources {
+        let (items, error) =
+            online::items_or_saved_copy(&cache_dir.join(cache_file), fresh, |item| {
+                extract_active_desktop_quest(item, label, now).is_some()
+            });
+        source_errors.extend(error);
+        match items {
+            Some(items) => {
                 used_sources.push(label.to_string());
                 for item in items {
                     let Some(quest) = extract_active_desktop_quest(&item, label, now) else {
@@ -1459,7 +1460,7 @@ async fn fetch_active_desktop_quests(
                         .or_insert(quest);
                 }
             }
-            Err(error) => source_errors.push(error),
+            None => continue,
         }
     }
 
@@ -3850,27 +3851,42 @@ async fn fetch_gamelist_from_discord() -> Result<String, String> {
 }
 
 async fn fetch_detectable_games() -> Result<String, String> {
-    let client = tauri_plugin_http::reqwest::Client::builder()
+    let client = reqwest::Client::builder()
         .user_agent(concat!("DiscordQuestHelper/", env!("CARGO_PKG_VERSION")))
-        .timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(60))
         .build()
         .map_err(|e| format!("Failed to create game list client: {}", e))?;
-    let response = client
-        .get("https://discord.com/api/applications/detectable")
-        .send()
+    let fresh = online::get_bytes(&client, "https://discord.com/api/applications/detectable")
         .await
-        .map_err(|e| format!("Failed to fetch game list: {}", e))?;
-    if !response.status().is_success() {
-        return Err(format!(
-            "Discord game list returned HTTP {}",
-            response.status()
-        ));
-    }
+        .and_then(|bytes| String::from_utf8(bytes).map_err(|e| e.to_string()))
+        .and_then(|text| {
+            if is_detectable_game_list(&text) {
+                Ok(text)
+            } else {
+                Err("the list came back empty or unreadable".to_string())
+            }
+        });
 
-    response
-        .text()
-        .await
-        .map_err(|e| format!("Failed to read game list response: {}", e))
+    // The bundled list is months behind, so new quest games are missing from it.
+    // The last list Discord sent is a much better stand-in.
+    let cache_path = metadata_dir()?.join("discord-games.json");
+    match fresh {
+        Ok(text) => {
+            if let Err(error) = online::save_copy(&cache_path, text.as_bytes()) {
+                eprintln!("Could not save the game list: {error}");
+            }
+            Ok(text)
+        }
+        Err(error) => std::fs::read_to_string(&cache_path)
+            .ok()
+            .filter(|text| is_detectable_game_list(text))
+            .ok_or_else(|| format!("Failed to fetch game list: {error}")),
+    }
+}
+
+fn is_detectable_game_list(text: &str) -> bool {
+    serde_json::from_str::<Vec<ActiveQuestGameCatalogItem>>(text)
+        .is_ok_and(|games| !games.is_empty())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
